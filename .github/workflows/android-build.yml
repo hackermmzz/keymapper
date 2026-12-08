@@ -1,0 +1,187 @@
+name: Android Build
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUILD_TOOLS: "36.0.0"
+  PLATFORM: "android-36"
+  SHIZUKU_VERSION: "13.1.5"
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platforms;${PLATFORM}" "build-tools;${BUILD_TOOLS}"
+
+      - name: Cache build dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/dependencies
+          key: android-deps-shizuku-${{ env.SHIZUKU_VERSION }}-annotation-1.3.0-v1
+
+      # Keeps the debug signing key stable across runs so new APKs can be
+      # installed over older ones. Regenerated if the cache is ever evicted.
+      - name: Cache debug keystore
+        uses: actions/cache@v4
+        with:
+          path: build/debug.keystore
+          key: android-debug-keystore-v1
+
+      - name: Build and sign APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:?Android SDK not found}}"
+          TOOLS="$SDK_ROOT/build-tools/${BUILD_TOOLS}"
+          ANDROID_JAR="$SDK_ROOT/platforms/${PLATFORM}/android.jar"
+          ROOT="$PWD"
+          BUILD="$ROOT/build"
+          RUN="$BUILD/run"
+          DIST="$ROOT/dist"
+          DEPS="$BUILD/dependencies"
+          STAGE="$RUN/stage"
+          mkdir -p "$STAGE/classes" "$STAGE/dex" "$STAGE/generated" "$DIST" "$DEPS"
+
+          # --- Shizuku AAR dependencies (pinned + checksummed) ----------------
+          declare -A SHIZUKU_SUMS=(
+            [api]="4DEF9BDE498EF8626614C2FC5DB9AF4749C86F16F6C33E3F5658D35E70BAB59B"
+            [provider]="B0F18CD9812464EC171C53CAC93A819FE411718A3965C311F01EB4DE265381B3"
+            [aidl]="33FE7191CDD69FCB66D649264F3B0C47ACB2F3D6343AFC05B98DBBFF6F221963"
+            [shared]="4659642C9339BE0A26E9C65BB8648F7AD6D8F4A465F557993CCBC78802381635"
+          )
+
+          SHIZUKU_JARS=()
+          for library in api provider aidl shared; do
+            file="$library-$SHIZUKU_VERSION.aar"
+            cached="$DEPS/$file"
+            sha="${SHIZUKU_SUMS[$library]}"
+            if ! echo "$sha  $cached" | sha256sum --check --status 2>/dev/null; then
+              echo "Downloading $file"
+              curl --fail --silent --show-error --location \
+                --output "$cached" \
+                "https://repo.maven.apache.org/maven2/dev/rikka/shizuku/$library/$SHIZUKU_VERSION/$file"
+              echo "$sha  $cached" | sha256sum --check
+            fi
+            jar="$RUN/$library-$SHIZUKU_VERSION.jar"
+            unzip -p "$cached" classes.jar > "$jar"
+            SHIZUKU_JARS+=("$jar")
+          done
+
+          # --- AndroidX annotation (pinned + checksummed) --------------------
+          ANNOTATIONS="$DEPS/annotation-1.3.0.jar"
+          ANN_SHA="97DC45AFEFE3A1E421DA42B8B6E9F90491477C45FC6178203E3A5E8A05EE8553"
+          if ! echo "$ANN_SHA  $ANNOTATIONS" | sha256sum --check --status 2>/dev/null; then
+            echo "Downloading annotation-1.3.0.jar"
+            curl --fail --silent --show-error --location \
+              --output "$ANNOTATIONS" \
+              "https://dl.google.com/dl/android/maven2/androidx/annotation/annotation/1.3.0/annotation-1.3.0.jar"
+            echo "$ANN_SHA  $ANNOTATIONS" | sha256sum --check
+          fi
+
+          # --- Resources ------------------------------------------------------
+          "$TOOLS/aapt2" compile --dir "$ROOT/res" -o "$RUN/resources.zip"
+          "$TOOLS/aapt2" link \
+            -o "$RUN/app.apk" \
+            --manifest "$ROOT/AndroidManifest.xml" \
+            -I "$ANDROID_JAR" \
+            --java "$STAGE/generated" \
+            "$RUN/resources.zip"
+
+          # --- AIDL -----------------------------------------------------------
+          AIDL_ROOT="$ROOT/aidl"
+          "$TOOLS/aidl" \
+            --lang=java --min_sdk_version=30 \
+            -I "$AIDL_ROOT" \
+            -p "$SDK_ROOT/platforms/${PLATFORM}/framework.aidl" \
+            -o "$STAGE/generated" \
+            "$AIDL_ROOT/dev/codex/wasdoplus/IWasdoInputService.aidl"
+
+          # --- Compile --------------------------------------------------------
+          mapfile -t SOURCES < <(find "$ROOT/src" "$STAGE/generated" -name '*.java' -print)
+          CLASSPATH="$ANDROID_JAR:$ANNOTATIONS"
+          for jar in "${SHIZUKU_JARS[@]}"; do
+            CLASSPATH="$CLASSPATH:$jar"
+          done
+          javac --release 11 -encoding UTF-8 \
+            -classpath "$CLASSPATH" \
+            -d "$STAGE/classes" \
+            "${SOURCES[@]}"
+
+          # --- Dex ------------------------------------------------------------
+          jar cf "$RUN/classes.jar" -C "$STAGE/classes" .
+          "$TOOLS/d8" \
+            --min-api 30 \
+            --lib "$ANDROID_JAR" \
+            --lib "$ANNOTATIONS" \
+            --output "$STAGE/dex" \
+            "$RUN/classes.jar" \
+            "${SHIZUKU_JARS[@]}"
+
+          for dex in "$STAGE"/dex/*.dex; do
+            jar uf "$RUN/app.apk" -C "$STAGE/dex" "$(basename "$dex")"
+          done
+          if [ -d "$ROOT/assets" ]; then
+            jar uf "$RUN/app.apk" -C "$ROOT" assets
+          fi
+
+          # --- Align ----------------------------------------------------------
+          "$TOOLS/zipalign" -f 4 "$RUN/app.apk" "$RUN/aligned.apk"
+
+          # --- Sign -----------------------------------------------------------
+          KEYSTORE="$BUILD/debug.keystore"
+          if [ ! -f "$KEYSTORE" ]; then
+            keytool -genkeypair \
+              -keystore "$KEYSTORE" \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Key Mapping Plus Local Debug"
+          fi
+
+          "$TOOLS/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out "$RUN/signed.apk" \
+            "$RUN/aligned.apk"
+          "$TOOLS/apksigner" verify --verbose "$RUN/signed.apk"
+          "$TOOLS/zipalign" -c 4 "$RUN/signed.apk"
+
+          mv -f "$RUN/signed.apk" "$DIST/wasdo-plus.apk"
+          sha256sum "$DIST/wasdo-plus.apk"
+          ls -lh "$DIST/wasdo-plus.apk"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasdo-plus-apk
+          path: dist/wasdo-plus.apk
+          if-no-files-found: error
