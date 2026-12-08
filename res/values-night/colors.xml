@@ -1,0 +1,11 @@
+<resources>
+    <color name="app_background">#121813</color>
+    <color name="app_surface">#202A23</color>
+    <color name="app_surface_variant">#324B3A</color>
+    <color name="app_text">#E2EBE1</color>
+    <color name="app_muted_text">#B9C9BC</color>
+    <color name="app_primary">#A9D1B4</color>
+    <color name="app_on_primary">#163823</color>
+    <color name="app_on_surface_variant">#D2E9D4</color>
+    <color name="app_outline">#4D6051</color>
+</resources>
