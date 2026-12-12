@@ -297,9 +297,15 @@ final class Profiles {
             rule.repeatInterval = Math.min(10000, Math.max(0, value.optLong("repeatInterval", 0)));
             rule.repeatDelay = Math.min(10000, Math.max(0, value.optLong("repeatDelay", rule.repeatDelay)));
             if (rule.repeatInterval > 0 && (!rule.tapOnDown || rule.releaseOnly)) throw new JSONException("Invalid repeat mode");
-            if (rule.releaseOnly) rule.tapOnRelease = true;
             try { rule.timing = InputEngine.PressTiming.valueOf(value.optString("timing", "IMMEDIATE")); }
             catch (IllegalArgumentException invalid) { throw new JSONException("Invalid press trigger"); }
+            if (rule.releaseOnly) {
+                // Both editors hide press triggers for a release-only binding.
+                // Older backups can still contain a stale double/long press selection.
+                rule.tapOnRelease = true;
+                rule.tapOnDown = false;
+                rule.timing = InputEngine.PressTiming.IMMEDIATE;
+            }
             try { rule.mouseLookOnHold = InputEngine.MouseLookOnHold.valueOf(value.optString("mouseLookOnHold", "OFF")); }
             catch (IllegalArgumentException invalid) { throw new JSONException("Invalid held mouse mode"); }
             if (rule.mouseLookOnHold == InputEngine.MouseLookOnHold.DRAG_KEY

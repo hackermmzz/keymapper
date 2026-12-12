@@ -20,16 +20,17 @@ final class AppSettings {
     private static final String POINTER_SPEED = "pointer_speed";
     private static final String LOOK_INTERPOLATION = "look_interpolation";
     private static final String LOOK_RATE_CUSTOM = "look_rate_custom";
+    private static final String LOOK_RATE_SMOOTH = "look_rate_smooth";
     private static final String LOOK_RATE_DEGREES = "look_rate_degrees";
     private static final String LOOK_RATE_TURN_DISTANCE = "look_rate_turn_distance";
 
     static final class LookRate {
-        final boolean custom;
+        final LookFrameQueue.Mode mode;
         final float degreesPerSecond;
         final float turnDistance;
 
-        LookRate(boolean custom, float degreesPerSecond, float turnDistance) {
-            this.custom = custom;
+        LookRate(LookFrameQueue.Mode mode, float degreesPerSecond, float turnDistance) {
+            this.mode = mode;
             this.degreesPerSecond = degreesPerSecond;
             this.turnDistance = turnDistance;
         }
@@ -74,20 +75,24 @@ final class AppSettings {
     }
 
     static LookRate lookRate(Context context) {
-        return new LookRate(preferences(context).getBoolean(LOOK_RATE_CUSTOM, false),
+        SharedPreferences prefs = preferences(context);
+        LookFrameQueue.Mode mode = prefs.getBoolean(LOOK_RATE_CUSTOM, false) ? LookFrameQueue.Mode.CUSTOM
+                : prefs.getBoolean(LOOK_RATE_SMOOTH, false) ? LookFrameQueue.Mode.SMOOTH : LookFrameQueue.Mode.AUTO;
+        return new LookRate(mode,
                 readMultiplier(context, LOOK_RATE_DEGREES, DEFAULT_LOOK_DEGREES_PER_SECOND,
                         MIN_LOOK_DEGREES_PER_SECOND, MAX_LOOK_DEGREES_PER_SECOND),
                 readMultiplier(context, LOOK_RATE_TURN_DISTANCE, DEFAULT_LOOK_TURN_DISTANCE,
                         MIN_LOOK_TURN_DISTANCE, MAX_LOOK_TURN_DISTANCE));
     }
 
-    static void setLookRate(Context context, boolean custom, float degreesPerSecond, float turnDistance) {
+    static void setLookRate(Context context, LookFrameQueue.Mode mode, float degreesPerSecond, float turnDistance) {
         if (!Float.isFinite(degreesPerSecond) || degreesPerSecond < MIN_LOOK_DEGREES_PER_SECOND
                 || degreesPerSecond > MAX_LOOK_DEGREES_PER_SECOND || !Float.isFinite(turnDistance)
                 || turnDistance < MIN_LOOK_TURN_DISTANCE || turnDistance > MAX_LOOK_TURN_DISTANCE) {
             throw new IllegalArgumentException("Invalid look rate calibration");
         }
-        preferences(context).edit().putBoolean(LOOK_RATE_CUSTOM, custom)
+        preferences(context).edit().putBoolean(LOOK_RATE_CUSTOM, mode == LookFrameQueue.Mode.CUSTOM)
+                .putBoolean(LOOK_RATE_SMOOTH, mode == LookFrameQueue.Mode.SMOOTH)
                 .putFloat(LOOK_RATE_DEGREES, degreesPerSecond)
                 .putFloat(LOOK_RATE_TURN_DISTANCE, turnDistance).apply();
     }

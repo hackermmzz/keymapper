@@ -61,8 +61,6 @@ public final class InputBridge extends Service {
     private static final int NOTIFICATION_ID = 1;
     private static final long FOREGROUND_POLL_MS = 180;
     private static final int LOOK_CONTACT = -1;
-    private static final long LOOK_FRAME_MS = 8;
-    private static final long LOOK_MAX_PENDING_MS = 48;
     private static final long LOOK_IDLE_RELEASE_MS = 1000;
     private static final long ZOOM_WHEEL_AIM_PAUSE_MS = 100;
     private static final int[] MOUSE_BUTTONS = {
@@ -72,13 +70,14 @@ public final class InputBridge extends Service {
     private static InputBridge running;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
+    // Keep input ordered on the main looper, including during UI traversal barriers.
+    private final Handler inputHandler = Handler.createAsync(Looper.getMainLooper());
     private final TouchSink touchSink = new TouchSink();
     private final VisiblePointerMotion visiblePointer = new VisiblePointerMotion(touchSink);
     private final WheelDragMotion wheelDrags = new WheelDragMotion(touchSink);
     private final ZoomSliderMotion zoomSlider = new ZoomSliderMotion(touchSink);
-    private final LookInterpolation lookInterpolation = new LookInterpolation((int) LOOK_FRAME_MS);
-    private final LookTurnRate lookTurnRate = new LookTurnRate((int) LOOK_FRAME_MS, (int) LOOK_MAX_PENDING_MS);
-    private final Runnable releaseLookTask = this::releaseLook;
+    private final LookFrameQueue lookFrames = new LookFrameQueue();
+    private final Runnable releaseLookTask = this::releaseIdleLook;
     private final Runnable requestLookFrameTask = this::requestLookFrame;
     private final Runnable requestWheelFrameTask = this::requestWheelFrame;
     private final Runnable updateMouseRoutingTask = this::updateMouseRouting;
@@ -171,14 +170,8 @@ public final class InputBridge extends Service {
     private int displayRotation = -1;
     private int mouseButtons;
     private MouseLookMotion lookContact;
-    private double pendingLookX;
-    private double pendingLookY;
-    private double remainingLookX;
-    private double remainingLookY;
-    private long lookSampleAt = MouseLookMotion.NO_INPUT_TIME;
-    private long lastLookInputAt;
-    private long nextLookFrameAt;
-    private boolean interpolateLook;
+    private long releaseLookAt = LookInterpolation.IDLE;
+    private LookFrameQueue.Mode lookMode;
     private double lookShortSidesPerSecond;
     private float globalMouseSensitivity = AppSettings.DEFAULT_MOUSE_SENSITIVITY;
     private float visiblePointerSpeed = AppSettings.DEFAULT_POINTER_SPEED;
@@ -259,12 +252,10 @@ public final class InputBridge extends Service {
         foregroundThread.start();
         foregroundWorker = new Handler(foregroundThread.getLooper());
         backend = new ShizukuBackend(this, this::onBackendStateChanged);
-        // Input work shares the main looper and can run during UI traversal barriers.
-        Handler inputHandler = Handler.createAsync(handler.getLooper());
         gestures = new TouchDispatcher(backend, inputHandler, this::resetContacts, this::prepareTouchFrame);
         engine = new InputEngine(touchSink, (delay, action) -> {
-            handler.postDelayed(action, delay);
-            return () -> handler.removeCallbacks(action);
+            inputHandler.postDelayed(action, delay);
+            return () -> inputHandler.removeCallbacks(action);
         });
         keyboard = new KeyboardEvents(backend, inputHandler, new KeyboardEvents.Listener() {
             @Override
@@ -528,7 +519,7 @@ public final class InputBridge extends Service {
             boolean wasHidden = wantsMouseHidden();
             engine.keyDown(code, 0);
             if (calibrateZoom) {
-                handler.removeCallbacks(requestWheelFrameTask);
+                inputHandler.removeCallbacks(requestWheelFrameTask);
                 zoomSlider.calibrate();
                 zoomAimPausedUntil = 0;
             }
@@ -732,7 +723,7 @@ public final class InputBridge extends Service {
     }
 
     private void configureWheelMotion() {
-        handler.removeCallbacks(requestWheelFrameTask);
+        inputHandler.removeCallbacks(requestWheelFrameTask);
         List<WheelDragMotion.Drag> scaled = new ArrayList<>();
         Profiles.ZoomSlider slider = floatingProfile == null ? null : floatingProfile.zoomSlider;
         if (floatingProfile != null && slider == null) {
@@ -782,7 +773,7 @@ public final class InputBridge extends Service {
         mouseButtons = 0;
         hideVisiblePointer();
         lookContact = null;
-        handler.removeCallbacks(releaseLookTask);
+        cancelIdleRelease();
         clearPendingLook();
         cancelWheelMotion();
         gestures.releaseAll();
@@ -849,12 +840,15 @@ public final class InputBridge extends Service {
         visiblePointerSpeed = AppSettings.pointerSpeed(this);
         boolean enabled = AppSettings.isLookInterpolationEnabled(this);
         AppSettings.LookRate lookRate = AppSettings.lookRate(this);
-        double shortSidesPerSecond = lookRate.custom ? lookRate.degreesPerSecond / 360.0 * lookRate.turnDistance : 0;
-        if (interpolateLook != enabled || (enabled && shortSidesPerSecond != lookShortSidesPerSecond)) {
-            clearPendingLook();
+        LookFrameQueue.Mode mode = enabled ? lookRate.mode : LookFrameQueue.Mode.DIRECT;
+        double shortSidesPerSecond = mode == LookFrameQueue.Mode.CUSTOM
+                ? lookRate.degreesPerSecond / 360.0 * lookRate.turnDistance : 0;
+        if (mode != lookMode || shortSidesPerSecond != lookShortSidesPerSecond) {
+            lookMode = mode;
+            lookShortSidesPerSecond = shortSidesPerSecond;
+            cancelLookFrame();
+            lookFrames.reset(mode);
         }
-        interpolateLook = enabled;
-        lookShortSidesPerSecond = shortSidesPerSecond;
     }
 
     private void addCapture() {
@@ -929,7 +923,7 @@ public final class InputBridge extends Service {
             else engine.keyUp(keyCode);
         }
         if (action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_HOVER_MOVE) return;
-        queueLook(capturedDelta(event, MotionEvent.AXIS_X), capturedDelta(event, MotionEvent.AXIS_Y), event);
+        queueLook(event);
     }
 
     private void handleVisibleMouse(MotionEvent event) {
@@ -1034,17 +1028,17 @@ public final class InputBridge extends Service {
     }
 
     private void scheduleWheelFrame() {
-        handler.removeCallbacks(requestWheelFrameTask);
+        inputHandler.removeCallbacks(requestWheelFrameTask);
         long when = nextWheelFrameAt();
-        if (when != WheelDragMotion.IDLE) handler.postAtTime(requestWheelFrameTask, when);
+        if (when != WheelDragMotion.IDLE) inputHandler.postAtTime(requestWheelFrameTask, when);
     }
 
     private void requestWheelFrame() {
-        if (nextWheelFrameAt() != WheelDragMotion.IDLE) gestures.requestFrame();
+        if (nextWheelFrameAt() != WheelDragMotion.IDLE) gestures.requestFrameNow();
     }
 
     private void cancelWheelMotion() {
-        handler.removeCallbacks(requestWheelFrameTask);
+        inputHandler.removeCallbacks(requestWheelFrameTask);
         wheelDrags.cancel();
         zoomSlider.cancel();
         zoomAimPausedUntil = 0;
@@ -1071,136 +1065,99 @@ public final class InputBridge extends Service {
         return zoomSlider.ownsContact() || SystemClock.uptimeMillis() < zoomAimPausedUntil;
     }
 
-    private void queueLook(double dx, double dy, MotionEvent event) {
-        if (zoomPausesAim()) return;
-        if (!Double.isFinite(dx) || !Double.isFinite(dy) || (dx == 0 && dy == 0)) return;
+    private void queueLook(MotionEvent event) {
         boolean dragKey = dragsHeldKey();
-        if (!dragKey && look == null) return;
+        if ((!dragKey && look == null) || zoomPausesAim()) return;
         long now = SystemClock.uptimeMillis();
-        if (now - lastLookInputAt > LOOK_MAX_PENDING_MS) clearPendingLook();
-        lastLookInputAt = now;
-        lookSampleAt = event.getEventTime();
-        if (interpolateLook && !usesCustomLookRate()) {
-            for (int i = 0; i < event.getHistorySize(); i++) {
-                lookInterpolation.recordSampleTime(event.getHistoricalEventTime(i));
-            }
-            lookInterpolation.recordSampleTime(lookSampleAt);
+        double sensitivity = globalMouseSensitivity * (look == null ? 1f : look.sensitivity);
+        boolean accepted = false;
+        for (int i = 0; i < event.getHistorySize(); i++) {
+            accepted |= lookFrames.offer(event.getHistoricalAxisValue(MotionEvent.AXIS_X, i) * sensitivity,
+                    event.getHistoricalAxisValue(MotionEvent.AXIS_Y, i) * sensitivity,
+                    event.getHistoricalEventTime(i), now);
         }
-        float sensitivity = globalMouseSensitivity * (look == null ? 1f : look.sensitivity);
-        pendingLookX += dx * sensitivity;
-        pendingLookY += dy * sensitivity;
+        accepted |= lookFrames.offer(event.getAxisValue(MotionEvent.AXIS_X) * sensitivity,
+                event.getAxisValue(MotionEvent.AXIS_Y) * sensitivity, event.getEventTime(), now);
+        if (!accepted) return;
+
         if (!dragKey && (skipHeldMouseLook || heldMouseLook != InputEngine.MouseLookOnHold.LOOK_REGION)) {
-            handler.removeCallbacks(releaseLookTask);
-            handler.postDelayed(releaseLookTask, LOOK_IDLE_RELEASE_MS);
+            // Move the deadline without removing and re-posting a timer for every report.
+            if (releaseLookAt == LookInterpolation.IDLE) inputHandler.postDelayed(releaseLookTask, LOOK_IDLE_RELEASE_MS);
+            releaseLookAt = now + LOOK_IDLE_RELEASE_MS;
         }
         scheduleLook();
     }
 
+    private void releaseIdleLook() {
+        if (releaseLookAt == LookInterpolation.IDLE) return;
+        if (SystemClock.uptimeMillis() < releaseLookAt) inputHandler.postAtTime(releaseLookTask, releaseLookAt);
+        else releaseLook();
+    }
+
+    private void cancelIdleRelease() {
+        if (releaseLookAt != LookInterpolation.IDLE) inputHandler.removeCallbacks(releaseLookTask);
+        releaseLookAt = LookInterpolation.IDLE;
+    }
+
     private void scheduleLook() {
-        long due = Math.max(nextLookWorkAt(), SystemClock.uptimeMillis());
+        long due = lookFrames.nextFrameAt();
         if (due >= postedLookFrameAt) return;
-        handler.removeCallbacks(requestLookFrameTask);
-        postedLookFrameAt = due;
-        handler.postAtTime(requestLookFrameTask, due);
+        cancelLookFrame();
+        if (due <= SystemClock.uptimeMillis()) {
+            // The dispatcher already coalesces requests and waits for the in-flight batch.
+            gestures.requestFrame();
+        } else {
+            postedLookFrameAt = due;
+            inputHandler.postAtTime(requestLookFrameTask, due);
+        }
+    }
+
+    private void cancelLookFrame() {
+        if (postedLookFrameAt != LookInterpolation.IDLE) inputHandler.removeCallbacks(requestLookFrameTask);
+        postedLookFrameAt = LookInterpolation.IDLE;
     }
 
     private void requestLookFrame() {
         postedLookFrameAt = LookInterpolation.IDLE;
-        if (nextLookWorkAt() != LookInterpolation.IDLE) gestures.requestFrame();
+        if (lookFrames.nextFrameAt() != LookInterpolation.IDLE) gestures.requestFrameNow();
     }
-
-    private long nextLookWorkAt() {
-        if (pendingLookX != 0 || pendingLookY != 0 || remainingLookX != 0 || remainingLookY != 0) {
-            return nextLookFrameAt;
-        }
-        return Math.max(nextLookFrameAt, usesCustomLookRate() ? lookTurnRate.nextFrameAt() : lookInterpolation.nextFrameAt());
-    }
-
-    private boolean usesCustomLookRate() { return interpolateLook && lookShortSidesPerSecond > 0; }
 
     private void prepareLookFrame() {
-        long nextWorkAt = nextLookWorkAt();
-        if (nextWorkAt == LookInterpolation.IDLE) return;
-        long now = SystemClock.uptimeMillis();
+        if (lookFrames.nextFrameAt() == LookInterpolation.IDLE) return;
         boolean dragKey = dragsHeldKey();
-        if (!targetActive || !isMouseHidden() || (!dragKey && look == null)
-                || now - lastLookInputAt > LOOK_MAX_PENDING_MS) {
+        if (!targetActive || !isMouseHidden() || (!dragKey && look == null)) {
             clearPendingLook();
             return;
         }
-        if (now < nextWorkAt) {
+        long now = SystemClock.uptimeMillis();
+        if (now < lookFrames.nextFrameAt()) {
             scheduleLook();
             return;
         }
-        handler.removeCallbacks(requestLookFrameTask);
-        postedLookFrameAt = LookInterpolation.IDLE;
-        // Cancel only the part of the unfinished edge movement that opposes fresh input.
-        double inputLength = Math.hypot(pendingLookX, pendingLookY);
-        if (inputLength > 0) {
-            double directionX = pendingLookX / inputLength;
-            double directionY = pendingLookY / inputLength;
-            double projected = remainingLookX * directionX + remainingLookY * directionY;
-            if (projected < 0) {
-                remainingLookX -= projected * directionX;
-                remainingLookY -= projected * directionY;
+        cancelLookFrame();
+        if (lookFrames.advance(now, lookShortSidesPerSecond * Math.min(width, height))) {
+            MouseLookMotion motion;
+            if (dragKey) {
+                motion = engine.moveHeldMouseFrame(lookFrames.dx(), lookFrames.dy(),
+                        Float.POSITIVE_INFINITY, width - 1, height - 1);
+            } else {
+                if (lookContact == null) {
+                    float x = clampX(look.x * width), y = clampY(look.y * height);
+                    lookContact = new MouseLookMotion(LOOK_CONTACT, x, y, MouseLookMotion.Policy.ORDINARY_LOOK);
+                    touchSink.touchDown(LOOK_CONTACT, x, y);
+                }
+                motion = lookContact;
+                motion.move(touchSink, lookFrames.dx(), lookFrames.dy(), look.radius * Math.min(width, height),
+                        width - 1, height - 1, now, lookFrames.inputAt(), lookFrames.inputX(), lookFrames.inputY());
             }
-        }
-        double dx = pendingLookX + remainingLookX;
-        double dy = pendingLookY + remainingLookY;
-        boolean customRate = usesCustomLookRate();
-        if (customRate) {
-            double pixelsPerSecond = lookShortSidesPerSecond * Math.min(width, height);
-            lookTurnRate.advance(pendingLookX, pendingLookY, remainingLookX, remainingLookY, now, pixelsPerSecond);
-            dx = lookTurnRate.dx();
-            dy = lookTurnRate.dy();
-        } else if (interpolateLook) {
-            lookInterpolation.advance(pendingLookX, pendingLookY, now);
-            dx = lookInterpolation.dx() + remainingLookX;
-            dy = lookInterpolation.dy() + remainingLookY;
-        }
-        // MouseLookMotion preserves excess travel across strokes, including batches larger than the look area.
-        MouseLookMotion motion = null;
-        if (dragKey) {
-            // This contact starts on the mapped button and can travel to the actual screen edge.
-            motion = engine.moveHeldMouseFrame(dx, dy, Float.POSITIVE_INFINITY, width - 1, height - 1);
-        } else if (look != null && (dx != 0 || dy != 0)) {
-            if (lookContact == null) {
-                float x = clampX(look.x * width), y = clampY(look.y * height);
-                lookContact = new MouseLookMotion(LOOK_CONTACT, x, y, MouseLookMotion.Policy.ORDINARY_LOOK);
-                touchSink.touchDown(LOOK_CONTACT, x, y);
-            }
-            motion = lookContact;
-            motion.move(touchSink, dx, dy, look.radius * Math.min(width, height), width - 1, height - 1,
-                    now, lookSampleAt, pendingLookX, pendingLookY);
-        }
-        pendingLookX = 0;
-        pendingLookY = 0;
-        lookSampleAt = MouseLookMotion.NO_INPUT_TIME;
-        remainingLookX = motion == null ? 0 : motion.remainingX();
-        remainingLookY = motion == null ? 0 : motion.remainingY();
-        if (customRate) {
-            // A return to the anchor still uses the same per-frame turn budget.
-            nextLookFrameAt = now + LOOK_FRAME_MS;
-        } else {
-            // An edge restart can use an extra frame without postponing a pending interpolation step.
-            nextLookFrameAt = remainingLookX == 0 && remainingLookY == 0
-                    ? Math.min(now + LOOK_FRAME_MS, lookInterpolation.nextFrameAt()) : now;
+            if (motion != null) lookFrames.carry(motion.remainingX(), motion.remainingY());
         }
         scheduleLook();
     }
 
     private void clearPendingLook() {
-        handler.removeCallbacks(requestLookFrameTask);
-        postedLookFrameAt = LookInterpolation.IDLE;
-        lookInterpolation.clear();
-        lookTurnRate.clear();
-        pendingLookX = 0;
-        pendingLookY = 0;
-        remainingLookX = 0;
-        remainingLookY = 0;
-        lookSampleAt = MouseLookMotion.NO_INPUT_TIME;
-        lastLookInputAt = 0;
-        nextLookFrameAt = 0;
+        cancelLookFrame();
+        lookFrames.clear();
     }
 
     private void releaseLook() {
@@ -1208,7 +1165,7 @@ public final class InputBridge extends Service {
     }
 
     private void releaseLook(boolean discardPending) {
-        handler.removeCallbacks(releaseLookTask);
+        cancelIdleRelease();
         clearPendingLook();
         if (discardPending) {
             lookContact = null;

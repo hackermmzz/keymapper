@@ -126,6 +126,14 @@ final class TouchDispatcher {
         scheduleDrain();
     }
 
+    // A timer is already running on the input looper. Let any pending drain
+    // or in-flight completion pick up this request, otherwise collect it now.
+    void requestFrameNow() {
+        if (closed) return;
+        frameRequested = true;
+        if (canDrain()) drain();
+    }
+
     void down(int id, float x, float y) { enqueue(new Operation(Kind.DOWN, id, x, y)); }
     void move(int id, float x, float y) { enqueue(new Operation(Kind.MOVE, id, x, y)); }
     void moveJoystick(int id, float x, float y) { enqueue(new Operation(Kind.JOYSTICK_MOVE, id, x, y)); }
@@ -141,7 +149,7 @@ final class TouchDispatcher {
 
     void repeatTap(int id, float x, float y, float anchorX, float anchorY) {
         Operation repeat = new Operation(Kind.REPEAT_TAP, id, x, y, anchorX, anchorY);
-        if (active.size() >= MAX_POINTERS || hasConflictingTap(repeat)) return;
+        if (!canStartTap(repeat, SystemClock.uptimeMillis())) return;
         for (Operation op : pending) {
             if ((op.kind == Kind.TAP || op.kind == Kind.REPEAT_TAP) && op.matchesTap(x, y, anchorX, anchorY)) return;
         }
@@ -240,9 +248,12 @@ final class TouchDispatcher {
         scheduleDrain();
     }
 
+    private boolean canDrain() {
+        return !closed && !posted && !collecting && !inFlight;
+    }
+
     private void scheduleDrain() {
-        if (closed || posted || collecting || inFlight
-                || (!cancelRequested && !frameRequested && pending.isEmpty())) return;
+        if (!canDrain() || (!cancelRequested && !frameRequested && pending.isEmpty())) return;
         posted = true;
         handler.post(drainTask);
     }
@@ -327,7 +338,7 @@ final class TouchDispatcher {
                     break;
                 case TAP:
                 case REPEAT_TAP:
-                    if (hasConflictingTap(op) || active.size() == MAX_POINTERS) {
+                    if (!canStartTap(op, now)) {
                         if (op.kind == Kind.TAP) {
                             if (waitingTaps == null) waitingTaps = new ArrayDeque<>();
                             waitingTaps.addLast(op);
@@ -372,11 +383,18 @@ final class TouchDispatcher {
         return true;
     }
 
-    private boolean hasConflictingTap(Operation op) {
+    private boolean canStartTap(Operation op, long now) {
+        int occupied = 0;
         for (Pointer pointer : active.values()) {
-            if (pointer.releaseAt != 0 && op.matchesTap(pointer.x, pointer.y, pointer.anchorX, pointer.anchorY)) return true;
+            if (pointer.releaseAt != 0) {
+                // A repeat timer can run before the release timer at the same
+                // deadline. The next drain always expires old taps first.
+                if (pointer.releaseAt <= now) continue;
+                if (op.matchesTap(pointer.x, pointer.y, pointer.anchorX, pointer.anchorY)) return false;
+            }
+            occupied++;
         }
-        return false;
+        return occupied < MAX_POINTERS;
     }
 
     private void start(int logicalId, Operation op, long now, long releaseAt, List<MotionEvent> events) {
@@ -443,13 +461,15 @@ final class TouchDispatcher {
 
     private void onTimedWorkDue() {
         scheduledWorkAt = Long.MAX_VALUE;
-        requestFrame();
+        requestFrameNow();
     }
 
     private boolean canAdvance() {
         if (cancelRequested || frameRequested) return true;
+        if (pending.isEmpty()) return false;
+        long now = SystemClock.uptimeMillis();
         for (Operation op : pending) {
-            if (op.kind != Kind.TAP || (!hasConflictingTap(op) && active.size() < MAX_POINTERS)) return true;
+            if (op.kind != Kind.TAP || canStartTap(op, now)) return true;
         }
         return false;
     }
@@ -462,7 +482,7 @@ final class TouchDispatcher {
                 sent = backend.inject(event, uid);
                 if (sent) remember(event, uid);
             }
-            event.recycle();
+            if (event != accepted) event.recycle();
         }
         if (!sent || batchGeneration != generation) cancelRemote();
         boolean delivered = sent;
@@ -474,14 +494,18 @@ final class TouchDispatcher {
                 cancelRequested = false;
                 onLostContacts.run();
             }
-            if (canAdvance()) scheduleDrain();
+            // Nothing else can be sent before this acknowledgement. Pick up
+            // coalesced input here, unless the reset callback posted a drain.
+            if (canDrain() && canAdvance()) drain();
         });
     }
 
     private void remember(MotionEvent event, int uid) {
         forgetAccepted();
         if (event.getActionMasked() != MotionEvent.ACTION_UP && event.getActionMasked() != MotionEvent.ACTION_CANCEL) {
-            accepted = MotionEvent.obtainNoHistory(event);
+            // The synchronous Binder call has returned. Keep ownership of the
+            // original until it is replaced or cancelled instead of copying it.
+            accepted = event;
             acceptedUid = uid;
         }
     }

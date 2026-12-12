@@ -39,7 +39,21 @@ public final class LegacyImportTest {
         rejects(() -> LegacyImport.readJson(utf8("{a:1}")));
         rejects(() -> LegacyImport.readJson(utf8("{\"a\":" + "[".repeat(50) + "0" + "]".repeat(50) + "}")));
         checksButtonTouchRadiusRoundTrip();
+        checksReleaseOnlyTiming();
         System.out.println("LegacyImport: JSON, ZIP, orientation, malformed data and touch radius checks passed");
+    }
+
+    private static void checksReleaseOnlyTiming() throws JSONException {
+        for (String timing : new String[] {"LONG_PRESS", "DOUBLE_PRESS"}) {
+            JSONObject rule = new JSONObject().put("key", 62).put("tapOnDown", true)
+                    .put("timing", timing).put("releaseOnly", true);
+            JSONObject layout = new JSONObject().put("schema", 1).put("name", "Test")
+                    .put("rules", new org.json.JSONArray().put(rule));
+            Profiles.Rule saved = Profiles.read(layout).rules.get(0);
+            check(saved.releaseOnly && saved.tapOnRelease && !saved.tapOnDown
+                    && saved.timing == InputEngine.PressTiming.IMMEDIATE,
+                    "Release-only binding kept an incompatible press trigger");
+        }
     }
 
     private static void checkLayout(LegacyImport.Result result) {

@@ -32,10 +32,11 @@ public final class InputEngineTest {
         mouseMovesTheSameKeyContactWithinBounds();
         mouseRestartsAtEdgeWithoutReleasingTheKey();
         mouseAtAnExactScreenEdgeStillMovesParallelToIt();
+        fractionalDragAnchorsUseTheInjectedEdgePixel();
         heldMouseCanTravelAcrossTheViewport();
         subpixelMouseMotionAccumulatesBeforeDispatch();
         mouseKeepsRemainderWhenReanchoringNeedsItsOwnFrame();
-        System.out.println("InputEngine: 18 regression cases passed");
+        System.out.println("InputEngine: 19 regression cases passed");
     }
 
     private static void releaseTapAndToggleAreEdgeTriggered() {
@@ -370,6 +371,24 @@ public final class InputEngineTest {
         rig.engine.cancel();
         check(rig.contacts.isEmpty() && rig.taps == 0 && rig.gateChanges == 2,
                 "Cancellation did not clean up an edge drag");
+    }
+
+    private static void fractionalDragAnchorsUseTheInjectedEdgePixel() {
+        TestRig rig = new TestRig();
+        for (int edge : new int[] {0, 99}) {
+            float x = edge == 0 ? .0025f : .9875f;
+            InputEngine.Binding key = new InputEngine.Binding(ALT, x, .5f, false, false)
+                    .withMouseLookOnHold(InputEngine.MouseLookOnHold.DRAG_KEY);
+            rig.engine.configureNormalized(List.of(key), null, 100, 100);
+            rig.engine.keyDown(ALT, 0);
+            int id = rig.contacts.keySet().iterator().next();
+            int ups = rig.touchUps;
+            rig.engine.moveHeldMouseFrame(edge == 0 ? -40 : 40, 12, Float.POSITIVE_INFINITY, 99, 99);
+            float[] point = rig.contacts.get(id);
+            check(point[0] == edge && point[1] == 62 && rig.touchUps == ups,
+                    "A subpixel gap at the injected edge blocked movement along it");
+            rig.engine.keyUp(ALT);
+        }
     }
 
     private static void heldMouseCanTravelAcrossTheViewport() {

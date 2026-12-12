@@ -49,6 +49,10 @@ final class LookInterpolation {
     }
 
     void advance(double freshX, double freshY, long now) {
+        advanceAdaptive(freshX, freshY, now, deadline(now, delayMs));
+    }
+
+    void advanceAdaptive(double freshX, double freshY, long now, long tailAt) {
         dx = 0;
         dy = 0;
         if (pendingAt != IDLE && now >= pendingAt) emitPending();
@@ -68,17 +72,18 @@ final class LookInterpolation {
         if (!Double.isFinite(distance) || distance == 0) return;
         double newDirectionX = freshX / distance;
         double newDirectionY = freshY / distance;
-        boolean recent = lastInputAt != Long.MIN_VALUE && now > lastInputAt && now - lastInputAt <= 3L * delayMs;
+        boolean recent = lastInputAt != Long.MIN_VALUE && now >= lastInputAt && now - lastInputAt <= 3L * delayMs;
         double alignment = directionX * newDirectionX + directionY * newDirectionY;
-        boolean reversed = recent && alignment < 0 && alignedInputs > 2;
+        boolean reversed = recent && alignment < 0;
         alignedInputs = recent && alignment >= ALIGNED_DIRECTION
                 ? Math.min(2 + STEADY_RAMP_FRAMES, alignedInputs + 1) : 1;
         directionX = newDirectionX;
         directionY = newDirectionY;
         lastInputAt = now;
 
-        if (reversed) {
-            // Resolve the older displacement with the new direction in this frame, without leaving a tail behind.
+        if (reversed || tailAt <= now) {
+            // Even a two-report flick can reverse. Settle the signed displacement
+            // now instead of moving in the old direction for another frame.
             dx += pendingX + laterX + freshX;
             dy += pendingY + laterY + freshY;
             clearQueue();
@@ -95,7 +100,7 @@ final class LookInterpolation {
         double pendingPartY = spread == 0 ? freshY - immediateY : freshY * .5;
         pendingX += pendingPartX;
         pendingY += pendingPartY;
-        pendingAt = pendingX == 0 && pendingY == 0 ? IDLE : Math.min(pendingAt, deadline(now, delayMs));
+        pendingAt = pendingX == 0 && pendingY == 0 ? IDLE : Math.min(pendingAt, tailAt);
         if (spread != 0) {
             laterX += freshX - immediateX - pendingPartX;
             laterY += freshY - immediateY - pendingPartY;

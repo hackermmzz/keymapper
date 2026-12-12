@@ -47,9 +47,9 @@ public final class LookInterpolationTest {
         LookInterpolation onDeadline = new LookInterpolation(8);
         onDeadline.advance(24, -8, 100);
         onDeadline.advance(-24, 8, 108);
-        expect(onDeadline, 0, 0, 116, "The old due tail and new immediate portion should cancel");
+        expect(onDeadline, -12, 4, LookInterpolation.IDLE, "A two-report flick must reverse in the current frame");
         onDeadline.advance(0, 0, 116);
-        expect(onDeadline, -12, 4, LookInterpolation.IDLE, "The new tail should keep its own direction");
+        expect(onDeadline, 0, 0, LookInterpolation.IDLE, "A short reversal must not drift after stopping");
     }
 
     private static void clearingDiscardsOnlyUnsentMotion() {

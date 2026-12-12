@@ -314,9 +314,13 @@ public final class InputEngine {
     public void configure(List<Binding> newBindings, Joystick newJoystick) {
         Map<Integer, List<Binding>> indexedBindings = new LinkedHashMap<>();
         for (Binding binding : newBindings) {
+            // Held drags start on whole pixels in TouchSink. A fractional gap at the edge
+            // would otherwise clip motion along the edge when the mouse also moves outwards.
+            boolean drag = binding.mouseLookOnHold == MouseLookOnHold.DRAG_KEY;
             // Each configured occurrence gets its own double-press window.
             indexedBindings.computeIfAbsent(binding.keyCode, ignored -> new ArrayList<>())
-                    .add(binding.at(binding.x, binding.y));
+                    .add(drag ? binding.at(Math.round(binding.x), Math.round(binding.y))
+                            : binding.at(binding.x, binding.y));
         }
         cancel();
         bindings = indexedBindings;

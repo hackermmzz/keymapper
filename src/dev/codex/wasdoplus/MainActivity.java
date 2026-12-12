@@ -279,9 +279,11 @@ public final class MainActivity extends Activity {
         LinearLayout interpolation = card();
         Switch interpolate = toggle(interpolation, "视角插值", AppSettings.isLookInterpolationEnabled(this));
         interpolate.setOnCheckedChangeListener((view, checked) -> AppSettings.setLookInterpolationEnabled(this, checked));
-        interpolation.addView(label("平滑鼠标移动产生的视角变化。", 14, palette.mutedText, false));
+        interpolation.addView(label("关闭后直接发送鼠标位移，停用平滑和转速上限。", 14, palette.mutedText, false));
         AppSettings.LookRate lookRate = AppSettings.lookRate(this);
-        ruleRow("视角插值速度", lookRate.custom ? formatted(lookRate.degreesPerSecond) + "°/秒" : "自动", v -> lookRateEditor());
+        String modeName = lookRate.mode == LookFrameQueue.Mode.CUSTOM ? formatted(lookRate.degreesPerSecond) + "°/秒"
+                : lookRate.mode == LookFrameQueue.Mode.SMOOTH ? "平滑优先" : "自动（低延迟）";
+        ruleRow("视角插值速度", modeName, v -> lookRateEditor());
         page.addView(action("键鼠测试", false, v -> showPreview(active == null && !saved.isEmpty() ? saved.get(0) : active)));
     }
 
@@ -593,11 +595,13 @@ public final class MainActivity extends Activity {
     private void lookRateEditor() {
         AppSettings.LookRate rate = AppSettings.lookRate(this);
         LinearLayout fields = dialogFields();
-        fields.addView(label("开启视角插值后使用。自动模式沿用默认插值行为。", 14, palette.mutedText, false));
+        fields.addView(label("开启视角插值后生效。自动模式只在鼠标上报间隔较长时平滑移动。若转动时有顿挫，可选平滑优先。", 14, palette.mutedText, false));
         RadioGroup mode = new RadioGroup(this);
-        RadioButton automatic = radio(mode, "自动");
+        RadioButton automatic = radio(mode, "自动（低延迟）");
+        RadioButton smooth = radio(mode, "平滑优先");
         RadioButton custom = radio(mode, "自定义");
-        mode.check(rate.custom ? custom.getId() : automatic.getId());
+        mode.check(rate.mode == LookFrameQueue.Mode.CUSTOM ? custom.getId()
+                : rate.mode == LookFrameQueue.Mode.SMOOTH ? smooth.getId() : automatic.getId());
         fields.addView(mode);
 
         LinearLayout customFields = new LinearLayout(this);
@@ -605,7 +609,7 @@ public final class MainActivity extends Activity {
         EditText degrees = number(customFields, "转速上限（°/秒）", Float.toString(rate.degreesPerSecond), true);
         EditText distance = number(customFields, "转一圈的拖动距离（屏幕短边倍数）", Float.toString(rate.turnDistance), true);
         customFields.addView(label("在游戏里横向累计拖过两个屏幕短边才转一圈，就填 2。角度随游戏内灵敏度而变。", 14, palette.mutedText, false));
-        customFields.setVisibility(rate.custom ? View.VISIBLE : View.GONE);
+        customFields.setVisibility(rate.mode == LookFrameQueue.Mode.CUSTOM ? View.VISIBLE : View.GONE);
         mode.setOnCheckedChangeListener((group, checked) -> customFields.setVisibility(checked == custom.getId() ? View.VISIBLE : View.GONE));
         fields.addView(customFields);
 
@@ -615,7 +619,9 @@ public final class MainActivity extends Activity {
                     : rate.degreesPerSecond;
             float turnDistance = useCustom ? value(distance, AppSettings.MIN_LOOK_TURN_DISTANCE, AppSettings.MAX_LOOK_TURN_DISTANCE)
                     : rate.turnDistance;
-            AppSettings.setLookRate(this, useCustom, speed, turnDistance);
+            LookFrameQueue.Mode selected = useCustom ? LookFrameQueue.Mode.CUSTOM
+                    : smooth.isChecked() ? LookFrameQueue.Mode.SMOOTH : LookFrameQueue.Mode.AUTO;
+            AppSettings.setLookRate(this, selected, speed, turnDistance);
             home();
         });
     }
