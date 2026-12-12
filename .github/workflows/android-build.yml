@@ -2,7 +2,7 @@ name: Android Build
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, 'codex/**']
   pull_request:
   workflow_dispatch:
 
@@ -144,6 +144,23 @@ jobs:
             -classpath "$CLASSPATH" \
             -d "$STAGE/classes" \
             "${SOURCES[@]}"
+
+          # Run the JVM regression suites outside the APK. LegacyImportTest uses
+          # Android's real JsonReader and org.json instead of SDK stub methods.
+          TEST_CLASSES="$RUN/test-classes"
+          mkdir -p "$TEST_CLASSES"
+          javac --release 11 -encoding UTF-8 -classpath "$STAGE/classes:$CLASSPATH" \
+            -d "$TEST_CLASSES" "$ROOT"/tests/*.java
+          FRAMEWORK="android-all-11-robolectric-6757853.jar"
+          curl --fail --silent --show-error --location --retry 3 \
+            -o "$RUN/$FRAMEWORK" \
+            "https://repo.maven.apache.org/maven2/org/robolectric/android-all/11-robolectric-6757853/$FRAMEWORK"
+          echo "62f577ca49f62f0da5d6a2a839d80ef377054b9ccd14811035593bf351295b31  $RUN/$FRAMEWORK" | sha256sum --check
+          for suite in "$ROOT"/tests/*Test.java; do
+            echo "Running $(basename "$suite")"
+            java -ea -classpath "$TEST_CLASSES:$STAGE/classes:$RUN/$FRAMEWORK" \
+              "dev.codex.wasdoplus.$(basename "$suite" .java)"
+          done
 
           # --- Dex ------------------------------------------------------------
           jar cf "$RUN/classes.jar" -C "$STAGE/classes" .
