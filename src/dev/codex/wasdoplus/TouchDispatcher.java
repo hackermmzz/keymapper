@@ -92,6 +92,8 @@ final class TouchDispatcher {
     private int targetUid = -1;
     private long downTime;
     private long scheduledWorkAt = Long.MAX_VALUE;
+    /** Motion waits here after a press or release so the two samples cannot share a timestamp. */
+    private long holdMotionUntil = Long.MAX_VALUE;
 
     // Only the dispatch thread accesses the events already accepted by Android.
     private MotionEvent accepted;
@@ -220,6 +222,7 @@ final class TouchDispatcher {
         trailingMoves.clear();
         frameRequested = false;
         downTime = 0;
+        holdMotionUntil = Long.MAX_VALUE;
         if (scheduledWorkAt != Long.MAX_VALUE) {
             handler.removeCallbacks(timedWork);
             scheduledWorkAt = Long.MAX_VALUE;
@@ -259,6 +262,7 @@ final class TouchDispatcher {
         boolean cancelBefore = cancelRequested;
         cancelRequested = false;
         long now = SystemClock.uptimeMillis();
+        if (holdMotionUntil <= now) holdMotionUntil = Long.MAX_VALUE;
         List<MotionEvent> events = new ArrayList<>();
         expireTaps(now, events);
         applyOperations(now, events);
@@ -287,11 +291,25 @@ final class TouchDispatcher {
     }
 
     private void applyOperations(long now, List<MotionEvent> events) {
+        // A glide sample shares one timestamp with every other finger in the batch.
+        // Games that keep a single sample will drop a press or a release, so any mapped
+        // key can stay down or stop responding for as long as the joystick is moving.
         ArrayDeque<Operation> waitingTaps = null;
+        ArrayDeque<Operation> deferredMotion = null;
         boolean moving = false;
+        boolean emittedStructural = !events.isEmpty();
+        // An early wake (a new key, or the look frame) must not publish motion that is
+        // still waiting out the previous press or release.
+        boolean holdingMotion = holdMotionUntil != Long.MAX_VALUE;
         while (!pending.isEmpty()) {
             Operation op = pending.removeFirst();
             Pointer pointer = active.get(op.id);
+            if ((op.kind == Kind.MOVE || op.kind == Kind.JOYSTICK_MOVE)
+                    && (emittedStructural || holdingMotion)) {
+                if (deferredMotion == null) deferredMotion = new ArrayDeque<>();
+                deferredMotion.addLast(op);
+                continue;
+            }
             if (op.kind == Kind.MOVE) {
                 trailingMoves.remove(op.id, op);
                 if (pointer != null && (pointer.x != op.x || pointer.y != op.y)) {
@@ -302,16 +320,10 @@ final class TouchDispatcher {
                 continue;
             }
             if (op.kind == Kind.JOYSTICK_MOVE) {
-                if (pointer != null && updateJoystick(pointer, op.x, op.y, now)) {
-                    events.add(event(now, MotionEvent.ACTION_MOVE, -1));
-                    moving = false;
-                }
+                if (pointer != null && updateJoystick(pointer, op.x, op.y, now)) moving = true;
                 continue;
             }
-            if (moving) {
-                events.add(event(now, MotionEvent.ACTION_MOVE, -1));
-                moving = false;
-            }
+            int mark = events.size();
             switch (op.kind) {
                 case DOWN:
                     if (pointer == null) start(op.id, op, now, 0, events);
@@ -339,17 +351,45 @@ final class TouchDispatcher {
                 default:
                     break;
             }
+            if (events.size() != mark) {
+                // The pointer-count sample already carries the latest coordinates.
+                moving = false;
+                emittedStructural = true;
+            }
         }
-        for (Pointer pointer : active.values()) {
-            if (pointer.settleAt == 0 || now < pointer.settleAt) continue;
-            JoystickGlide.Step step = JoystickGlide.advance(
-                    pointer.x, pointer.y, pointer.settledX, pointer.settledY, now, false);
-            pointer.x = step.x;
-            pointer.y = step.y;
-            pointer.settleAt = step.followAt;
-            if (step.moved) moving = true;
+        if (!emittedStructural && !holdingMotion) {
+            for (Pointer pointer : active.values()) {
+                if (pointer.settleAt == 0 || now < pointer.settleAt) continue;
+                JoystickGlide.Step step = JoystickGlide.advance(
+                        pointer.x, pointer.y, pointer.settledX, pointer.settledY, now, false);
+                pointer.x = step.x;
+                pointer.y = step.y;
+                pointer.settleAt = step.followAt;
+                if (step.moved) moving = true;
+            }
+        } else if (emittedStructural) {
+            long at = now + JoystickGlide.STEP_MS;
+            for (Pointer pointer : active.values()) {
+                if (pointer.settleAt != 0 && pointer.settleAt <= now) pointer.settleAt = at;
+            }
         }
-        if (moving) events.add(event(now, MotionEvent.ACTION_MOVE, -1));
+        if (moving && !emittedStructural && !holdingMotion && !active.isEmpty()) {
+            events.add(event(now, MotionEvent.ACTION_MOVE, -1));
+        }
+        if (deferredMotion != null) {
+            // Keep the original deadline. Extending it on every look frame would stall the finger.
+            if (holdMotionUntil == Long.MAX_VALUE) holdMotionUntil = now + JoystickGlide.STEP_MS;
+            for (Iterator<Operation> it = deferredMotion.descendingIterator(); it.hasNext();) {
+                pending.addFirst(it.next());
+            }
+        }
+        if (holdMotionUntil != Long.MAX_VALUE) {
+            for (Pointer pointer : active.values()) {
+                if (pointer.settleAt != 0 && pointer.settleAt < holdMotionUntil) {
+                    pointer.settleAt = holdMotionUntil;
+                }
+            }
+        }
         if (waitingTaps != null) pending.addAll(waitingTaps);
     }
 
@@ -357,6 +397,8 @@ final class TouchDispatcher {
         pointer.settledX = x;
         pointer.settledY = y;
         boolean holdContactPoint = pointer.x == pointer.anchorX && pointer.y == pointer.anchorY;
+        // A repeated target update must not keep postponing the first step, or the finger never leaves the contact point.
+        if (holdContactPoint && pointer.settleAt > now) return false;
         JoystickGlide.Step step = JoystickGlide.advance(pointer.x, pointer.y, x, y, now, holdContactPoint);
         pointer.x = step.x;
         pointer.y = step.y;
@@ -422,7 +464,7 @@ final class TouchDispatcher {
     }
 
     private void scheduleTimedWork() {
-        long earliest = Long.MAX_VALUE;
+        long earliest = holdMotionUntil;
         for (Pointer pointer : active.values()) {
             if (pointer.releaseAt != 0) earliest = Math.min(earliest, pointer.releaseAt);
             if (pointer.settleAt != 0) earliest = Math.min(earliest, pointer.settleAt);
@@ -440,7 +482,9 @@ final class TouchDispatcher {
 
     private boolean canAdvance() {
         if (cancelRequested || frameRequested) return true;
+        boolean holdingMotion = SystemClock.uptimeMillis() < holdMotionUntil;
         for (Operation op : pending) {
+            if (holdingMotion && (op.kind == Kind.MOVE || op.kind == Kind.JOYSTICK_MOVE)) continue;
             if (op.kind != Kind.TAP || (!hasConflictingTap(op) && active.size() < MAX_POINTERS)) return true;
         }
         return false;
