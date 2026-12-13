@@ -18,8 +18,6 @@ import java.util.Map;
 final class TouchDispatcher {
     private static final int MAX_POINTERS = 16;
     private static final long TAP_DURATION_MS = 36;
-    private static final long JOYSTICK_SETTLE_MS = 9;
-    private static final float JOYSTICK_APPROACH_PX = 0.5f;
 
     private enum Kind { DOWN, MOVE, JOYSTICK_MOVE, UP, TAP, REPEAT_TAP, RESTART }
 
@@ -344,32 +342,26 @@ final class TouchDispatcher {
         }
         for (Pointer pointer : active.values()) {
             if (pointer.settleAt == 0 || now < pointer.settleAt) continue;
-            pointer.x = pointer.settledX;
-            pointer.y = pointer.settledY;
-            pointer.settleAt = 0;
-            moving = true;
+            JoystickGlide.Step step = JoystickGlide.advance(
+                    pointer.x, pointer.y, pointer.settledX, pointer.settledY, now, false);
+            pointer.x = step.x;
+            pointer.y = step.y;
+            pointer.settleAt = step.followAt;
+            if (step.moved) moving = true;
         }
         if (moving) events.add(event(now, MotionEvent.ACTION_MOVE, -1));
         if (waitingTaps != null) pending.addAll(waitingTaps);
     }
 
     private static boolean updateJoystick(Pointer pointer, float x, float y, long now) {
-        float dx = x - pointer.x;
-        float dy = y - pointer.y;
-        if (dx == 0 && dy == 0) {
-            pointer.settleAt = 0;
-            return false;
-        }
-        // Android can keep a predicted coordinate when consecutive samples are identical.
-        // Approach the new point immediately and finish it past the prediction window.
-        double distance = Math.hypot(dx, dy);
-        double approach = Math.min(JOYSTICK_APPROACH_PX, distance / 2) / distance;
-        pointer.x = (float) (x - dx * approach);
-        pointer.y = (float) (y - dy * approach);
         pointer.settledX = x;
         pointer.settledY = y;
-        pointer.settleAt = now + JOYSTICK_SETTLE_MS;
-        return true;
+        boolean holdContactPoint = pointer.x == pointer.anchorX && pointer.y == pointer.anchorY;
+        JoystickGlide.Step step = JoystickGlide.advance(pointer.x, pointer.y, x, y, now, holdContactPoint);
+        pointer.x = step.x;
+        pointer.y = step.y;
+        pointer.settleAt = step.followAt;
+        return step.moved;
     }
 
     private boolean hasConflictingTap(Operation op) {
